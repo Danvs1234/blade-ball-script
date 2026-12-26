@@ -1,0 +1,709 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+local Stats = game:GetService("Stats")
+
+local LocalPlayer = Players.LocalPlayer
+
+local PARRY_PRESETS = {
+	Legit = { Margin = 0.13, SpeedScale = 0.0011, Cooldown = 0.095, RadiusPad = 6 },
+	Pro   = { Margin = 0.17, SpeedScale = 0.0016, Cooldown = 0.065, RadiusPad = 11 },
+	Rage  = { Margin = 0.22, SpeedScale = 0.0022, Cooldown = 0.045, RadiusPad = 18 },
+}
+
+local Config = {
+	BallESP = true,
+	TargetESP = true,
+	SmoothMode = false,
+	AutoParry = false,
+	SpectateBall = false,
+	AutoFaceBall = true,
+	Preset = "Pro",
+	MinParryDist = 6,
+	MaxParryDist = 125,
+	MenuKey = Enum.KeyCode.RightShift,
+}
+
+local isUnloaded = false
+local menuOpen = true
+local togglingMenu = false
+local lastParryTime = 0
+local lastBallScan = 0
+local lastPingRead = 0
+local cachedPingSec = 0.05
+local cachedBalls = {}
+local prevBallPos = {}
+local connections = {}
+local ballHighlight = nil
+local ballBillboard = nil
+local targetHighlight = nil
+local savedLighting = nil
+
+local function track(conn)
+	if conn then table.insert(connections, conn) end
+	return conn
+end
+
+local function notify(txt)
+	pcall(function() print("[VW BladeBall] " .. tostring(txt)) end)
+	pcall(function()
+		game:GetService("StarterGui"):SetCore("SendNotification", {
+			Title = "VoidWare // Blade Ball",
+			Text = tostring(txt),
+			Duration = 2,
+		})
+	end)
+end
+
+local function getGuiParent()
+	local ok, ui = pcall(function()
+		if typeof(gethui) == "function" then return gethui() end
+		return nil
+	end)
+	if ok and typeof(ui) == "Instance" then return ui end
+	return LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 10)
+end
+
+local guiParent = getGuiParent()
+if not guiParent then
+	warn("[VW BladeBall] Brak rodzica dla ScreenGui")
+	return
+end
+
+pcall(function()
+	local old = guiParent:FindFirstChild("VoidWareBladeBallUI")
+	if old then old:Destroy() end
+end)
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "VoidWareBladeBallUI"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 5000
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+local okParent = pcall(function() gui.Parent = guiParent end)
+if not okParent or not gui.Parent then
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if pg then gui.Parent = pg end
+end
+
+local function round(inst, r)
+	pcall(function()
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, r or 8)
+		c.Parent = inst
+	end)
+end
+
+local function stroke(inst, col, thick)
+	pcall(function()
+		local s = Instance.new("UIStroke")
+		s.Color = col or Color3.fromRGB(70, 80, 115)
+		s.Thickness = thick or 1
+		s.Transparency = 0.25
+		s.Parent = inst
+	end)
+end
+
+-- ==================== LOGO ŁADOWANIA ====================
+do
+	pcall(function()
+		local bg = Instance.new("Frame")
+		bg.Name = "VW_Intro"
+		bg.Size = UDim2.fromScale(1, 1)
+		bg.BackgroundColor3 = Color3.fromRGB(6, 8, 14)
+		bg.BorderSizePixel = 0
+		bg.ZIndex = 500
+		bg.Parent = gui
+
+		local badge = Instance.new("Frame")
+		badge.Size = UDim2.fromOffset(430, 112)
+		badge.Position = UDim2.fromScale(0.5, 0.5)
+		badge.AnchorPoint = Vector2.new(0.5, 0.5)
+		badge.BackgroundColor3 = Color3.fromRGB(15, 18, 30)
+		badge.BorderSizePixel = 0
+		badge.ZIndex = 501
+		badge.Parent = bg
+		round(badge, 16)
+		stroke(badge, Color3.fromRGB(0, 255, 255), 1.6)
+
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, -24, 0, 48)
+		lbl.Position = UDim2.fromOffset(12, 14)
+		lbl.BackgroundTransparency = 1
+		lbl.Text = "VOIDWARE // BLADE BALL PRO"
+		lbl.TextColor3 = Color3.fromRGB(0, 255, 255)
+		lbl.TextStrokeColor3 = Color3.fromRGB(168, 85, 247)
+		lbl.TextStrokeTransparency = 0.25
+		lbl.Font = Enum.Font.GothamBlack
+		lbl.TextSize = 24
+		lbl.ZIndex = 502
+		lbl.Parent = badge
+
+		local sub = Instance.new("TextLabel")
+		sub.Size = UDim2.new(1, -24, 0, 24)
+		sub.Position = UDim2.fromOffset(12, 64)
+		sub.BackgroundTransparency = 1
+		sub.Text = "Predictive parry engine, multi-ball & ESP"
+		sub.TextColor3 = Color3.fromRGB(175, 185, 215)
+		sub.Font = Enum.Font.GothamMedium
+		sub.TextSize = 13
+		sub.ZIndex = 502
+		sub.Parent = badge
+
+		task.delay(0.65, function()
+			if isUnloaded then pcall(function() bg:Destroy() end); return end
+			pcall(function()
+				local t1 = TweenService:Create(bg, TweenInfo.new(0.28, Enum.EasingStyle.Quint), { BackgroundTransparency = 1 })
+				local t2 = TweenService:Create(badge, TweenInfo.new(0.25, Enum.EasingStyle.Quint), { BackgroundTransparency = 1 })
+				local t3 = TweenService:Create(lbl, TweenInfo.new(0.22, Enum.EasingStyle.Quint), { TextTransparency = 1, TextStrokeTransparency = 1 })
+				local t4 = TweenService:Create(sub, TweenInfo.new(0.22, Enum.EasingStyle.Quint), { TextTransparency = 1 })
+				t1:Play(); t2:Play(); t3:Play(); t4:Play()
+			end)
+			task.delay(0.32, function()
+				pcall(function() bg:Destroy() end)
+			end)
+		end)
+	end)
+end
+
+-- ==================== SMOOTH MODE ====================
+local function applySmoothMode(enable)
+	if enable then
+		if not savedLighting then
+			pcall(function()
+				savedLighting = {
+					GlobalShadows = Lighting.GlobalShadows,
+					FogEnd = Lighting.FogEnd,
+					Brightness = Lighting.Brightness,
+				}
+			end)
+		end
+		pcall(function()
+			Lighting.GlobalShadows = false
+			Lighting.FogEnd = 1e6
+			for _, v in ipairs(Lighting:GetChildren()) do
+				if v:IsA("PostEffect") then
+					if v:GetAttribute("VW_Orig") == nil then v:SetAttribute("VW_Orig", v.Enabled) end
+					v.Enabled = false
+				end
+			end
+		end)
+	elseif savedLighting then
+		pcall(function()
+			Lighting.GlobalShadows = savedLighting.GlobalShadows
+			Lighting.FogEnd = savedLighting.FogEnd
+			Lighting.Brightness = savedLighting.Brightness
+			for _, v in ipairs(Lighting:GetChildren()) do
+				if v:IsA("PostEffect") and v:GetAttribute("VW_Orig") ~= nil then
+					v.Enabled = v:GetAttribute("VW_Orig")
+				end
+			end
+		end)
+	end
+end
+
+-- ==================== TELEMETRY & BALL ENGINE ====================
+local function getPingSec()
+	local now = os.clock()
+	if now - lastPingRead < 1.0 then return cachedPingSec end
+	lastPingRead = now
+	pcall(function()
+		local pingItem = Stats.Network.ServerStatsItem["Data Ping"]
+		if pingItem then
+			local ms = tonumber(string.match(tostring(pingItem:GetValueString()), "%d+"))
+			if ms then
+				cachedPingSec = math.clamp(ms / 1000, 0.015, 0.35)
+			end
+		end
+	end)
+	return cachedPingSec
+end
+
+local function refreshBalls()
+	local list = {}
+	local ballsFolder = Workspace:FindFirstChild("Balls")
+	if ballsFolder then
+		for _, child in ipairs(ballsFolder:GetChildren()) do
+			if child:IsA("BasePart") then
+				table.insert(list, child)
+			elseif child:IsA("Model") then
+				local p = child.PrimaryPart or child:FindFirstChildWhichIsA("BasePart", true)
+				if p then table.insert(list, p) end
+			end
+		end
+	end
+	if #list == 0 then
+		for _, child in ipairs(Workspace:GetChildren()) do
+			if child:IsA("BasePart") and string.find(string.lower(child.Name), "ball", 1, true) then
+				table.insert(list, child)
+			end
+		end
+	end
+	cachedBalls = list
+end
+
+local function getBallVelocity(ball, dt)
+	local now = os.clock()
+	local entry = prevBallPos[ball]
+	local vel = ball.AssemblyLinearVelocity
+	if entry and (now - entry.t) > 0.004 and (now - entry.t) < 0.25 then
+		local calcVel = (ball.Position - entry.pos) / (now - entry.t)
+		if calcVel.Magnitude > vel.Magnitude * 0.65 then
+			vel = calcVel
+		end
+	end
+	prevBallPos[ball] = { pos = ball.Position, t = now }
+	return vel
+end
+
+local function findHighlightedPlayer()
+	local alive = Workspace:FindFirstChild("Alive")
+	if alive then
+		for _, mdl in ipairs(alive:GetChildren()) do
+			if mdl:IsA("Model") and mdl:FindFirstChildOfClass("Highlight") then
+				local plr = Players:GetPlayerFromCharacter(mdl)
+				if plr then return plr end
+			end
+		end
+	end
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local char = plr.Character
+		if char and char:FindFirstChildOfClass("Highlight") then
+			return plr
+		end
+	end
+	return nil
+end
+
+local function findTargetedPlayer(ball, vel)
+	if not ball then return nil end
+
+	local attr = ball:GetAttribute("target") or ball:GetAttribute("Target") or ball:GetAttribute("realBall")
+	if typeof(attr) == "string" then
+		local plr = Players:FindFirstChild(attr)
+		if plr then return plr end
+	end
+
+	local hlPlr = findHighlightedPlayer()
+	if hlPlr then return hlPlr end
+
+	if not vel or vel.Magnitude < 4 then return nil end
+	local dir = vel.Unit
+	local bestPlr, bestDot = nil, 0.80
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+		if root then
+			local toPlr = (root.Position - ball.Position).Unit
+			local dot = dir:Dot(toPlr)
+			if dot > bestDot then
+				bestDot = dot
+				bestPlr = plr
+			end
+		end
+	end
+	return bestPlr
+end
+
+local function facePosition(pos)
+	if not Config.AutoFaceBall then return end
+	pcall(function()
+		local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+		if not root then return end
+		local lookPos = Vector3.new(pos.X, root.Position.Y, pos.Z)
+		if (lookPos - root.Position).Magnitude > 0.5 then
+			root.CFrame = CFrame.lookAt(root.Position, lookPos)
+		end
+	end)
+end
+
+local function triggerParry(preset)
+	local now = os.clock()
+	local cd = (preset and preset.Cooldown) or 0.065
+	if now - lastParryTime < cd then return end
+	lastParryTime = now
+
+	pcall(function()
+		local vim = game:GetService("VirtualInputManager")
+		vim:SendKeyEvent(true, Enum.KeyCode.F, false, game)
+		vim:SendKeyEvent(false, Enum.KeyCode.F, false, game)
+	end)
+end
+
+-- ==================== UI ====================
+local PANEL_OPEN_SIZE = UDim2.fromOffset(294, 492)
+local PANEL_CLOSED_SIZE = UDim2.fromOffset(294, 44)
+
+local panel = Instance.new("Frame")
+panel.Name = "VW_Panel"
+panel.Size = PANEL_OPEN_SIZE
+panel.Position = UDim2.fromScale(0.03, 0.16)
+panel.BackgroundColor3 = Color3.fromRGB(14, 16, 25)
+panel.BorderSizePixel = 0
+panel.Active = true
+panel.Draggable = true
+panel.ClipsDescendants = true
+panel.Visible = true
+panel.ZIndex = 10
+panel.Parent = gui
+round(panel, 12)
+stroke(panel, Color3.fromRGB(0, 255, 255), 1.2)
+
+pcall(function()
+	local grad = Instance.new("UIGradient")
+	grad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(22, 26, 40)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(10, 12, 20)),
+	})
+	grad.Rotation = 90
+	grad.Parent = panel
+end)
+
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, 44)
+header.BackgroundColor3 = Color3.fromRGB(22, 26, 42)
+header.BorderSizePixel = 0
+header.ZIndex = 11
+header.Parent = panel
+round(header, 12)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -16, 0, 22)
+title.Position = UDim2.fromOffset(12, 4)
+title.BackgroundTransparency = 1
+title.Text = "VOIDWARE // BLADE BALL PRO"
+title.TextColor3 = Color3.fromRGB(0, 255, 255)
+title.Font = Enum.Font.GothamBlack
+title.TextSize = 13
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.ZIndex = 12
+title.Parent = header
+
+local sub = Instance.new("TextLabel")
+sub.Size = UDim2.new(1, -16, 0, 14)
+sub.Position = UDim2.fromOffset(12, 24)
+sub.BackgroundTransparency = 1
+sub.Text = "Toggle: RightShift  •  Predictive Engine"
+sub.TextColor3 = Color3.fromRGB(155, 165, 195)
+sub.Font = Enum.Font.GothamMedium
+sub.TextSize = 10
+sub.TextXAlignment = Enum.TextXAlignment.Left
+sub.ZIndex = 12
+sub.Parent = header
+
+local telemetry = Instance.new("TextLabel")
+telemetry.Size = UDim2.new(1, -20, 0, 24)
+telemetry.Position = UDim2.fromOffset(10, 50)
+telemetry.BackgroundColor3 = Color3.fromRGB(20, 24, 38)
+telemetry.BorderSizePixel = 0
+telemetry.Text = "Dist: -- | Spd: -- | ETA: -- | AIM: --"
+telemetry.TextColor3 = Color3.fromRGB(190, 205, 240)
+telemetry.Font = Enum.Font.Code
+telemetry.TextSize = 10
+telemetry.ZIndex = 12
+telemetry.Parent = panel
+round(telemetry, 6)
+
+local function sectionLabel(txt, y)
+	local l = Instance.new("TextLabel")
+	l.Size = UDim2.new(1, -20, 0, 18)
+	l.Position = UDim2.fromOffset(10, y)
+	l.BackgroundTransparency = 1
+	l.Text = string.upper(txt)
+	l.TextColor3 = Color3.fromRGB(168, 85, 247)
+	l.Font = Enum.Font.GothamBold
+	l.TextSize = 10
+	l.TextXAlignment = Enum.TextXAlignment.Left
+	l.ZIndex = 12
+	l.Parent = panel
+end
+
+local function mkToggle(label, y, getFn, toggleFn)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, -20, 0, 30)
+	b.Position = UDim2.fromOffset(10, y)
+	b.BorderSizePixel = 0
+	b.Font = Enum.Font.GothamSemibold
+	b.TextSize = 12
+	b.TextColor3 = Color3.fromRGB(245, 248, 255)
+	b.ZIndex = 12
+	b.Parent = panel
+	round(b, 8)
+	stroke(b, Color3.fromRGB(70, 80, 115), 1)
+	local function refresh()
+		local st = getFn()
+		b.Text = (st and "●  " or "○  ") .. label .. "  [" .. (st and "ON" or "OFF") .. "]"
+		b.BackgroundColor3 = st and Color3.fromRGB(22, 92, 68) or Color3.fromRGB(30, 34, 48)
+	end
+	refresh()
+	b.MouseButton1Click:Connect(function() toggleFn(); refresh() end)
+end
+
+local function mkAction(label, y, col, cb)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, -20, 0, 30)
+	b.Position = UDim2.fromOffset(10, y)
+	b.BackgroundColor3 = col
+	b.BorderSizePixel = 0
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 12
+	b.TextColor3 = Color3.fromRGB(255, 255, 255)
+	b.Text = label
+	b.ZIndex = 12
+	b.Parent = panel
+	round(b, 8)
+	stroke(b, Color3.fromRGB(140, 160, 210), 0.7)
+	b.MouseButton1Click:Connect(cb)
+end
+
+local function clearVisuals()
+	pcall(function()
+		if ballHighlight then ballHighlight:Destroy(); ballHighlight = nil end
+		if ballBillboard then ballBillboard:Destroy(); ballBillboard = nil end
+		if targetHighlight then targetHighlight:Destroy(); targetHighlight = nil end
+	end)
+end
+
+sectionLabel("Visuals & FPS", 80)
+mkToggle("Ball ESP & Speed", 100, function() return Config.BallESP end, function()
+	Config.BallESP = not Config.BallESP
+	if not Config.BallESP then clearVisuals() end
+end)
+mkToggle("Target ESP", 135, function() return Config.TargetESP end, function()
+	Config.TargetESP = not Config.TargetESP
+	if not Config.TargetESP and targetHighlight then pcall(function() targetHighlight:Destroy() end); targetHighlight = nil end
+end)
+mkToggle("Smooth FPS Boost", 170, function() return Config.SmoothMode end, function()
+	Config.SmoothMode = not Config.SmoothMode
+	applySmoothMode(Config.SmoothMode)
+end)
+
+sectionLabel("Parry Engine", 212)
+mkToggle("Auto Parry (Predictive)", 232, function() return Config.AutoParry end, function()
+	Config.AutoParry = not Config.AutoParry
+	notify("Auto Parry: " .. (Config.AutoParry and "ON" or "OFF"))
+end)
+mkToggle("Auto Face Ball", 267, function() return Config.AutoFaceBall end, function()
+	Config.AutoFaceBall = not Config.AutoFaceBall
+end)
+mkToggle("Spectate Ball", 302, function() return Config.SpectateBall end, function()
+	Config.SpectateBall = not Config.SpectateBall
+	if not Config.SpectateBall then
+		local cam = Workspace.CurrentCamera
+		local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+		if cam and hum then cam.CameraSubject = hum end
+	end
+end)
+
+local presetBtn = Instance.new("TextButton")
+presetBtn.Size = UDim2.new(1, -20, 0, 30)
+presetBtn.Position = UDim2.fromOffset(10, 340)
+presetBtn.BackgroundColor3 = Color3.fromRGB(68, 42, 118)
+presetBtn.BorderSizePixel = 0
+presetBtn.Font = Enum.Font.GothamBold
+presetBtn.TextSize = 12
+presetBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+presetBtn.ZIndex = 12
+presetBtn.Parent = panel
+round(presetBtn, 8)
+stroke(presetBtn, Color3.fromRGB(0, 255, 255), 0.9)
+
+local function refreshPreset()
+	presetBtn.Text = "Mode: " .. Config.Preset .. " (click to cycle)"
+end
+refreshPreset()
+
+presetBtn.MouseButton1Click:Connect(function()
+	if Config.Preset == "Legit" then
+		Config.Preset = "Pro"
+	elseif Config.Preset == "Pro" then
+		Config.Preset = "Rage"
+	else
+		Config.Preset = "Legit"
+	end
+	refreshPreset()
+	notify("Tryb parry: " .. Config.Preset)
+end)
+
+mkAction("Manual Parry (F)", 378, Color3.fromRGB(36, 120, 195), function()
+	triggerParry(PARRY_PRESETS[Config.Preset])
+end)
+
+mkAction("Unload Script", 446, Color3.fromRGB(220, 58, 68), function()
+	if isUnloaded then return end
+	isUnloaded = true
+	Config.AutoParry = false
+	Config.SpectateBall = false
+	applySmoothMode(false)
+	clearVisuals()
+	local cam = Workspace.CurrentCamera
+	local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+	if cam and hum then pcall(function() cam.CameraSubject = hum end) end
+	for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+	table.clear(connections)
+	table.clear(prevBallPos)
+	pcall(function() gui:Destroy() end)
+end)
+
+local badgeBtn = Instance.new("TextButton")
+badgeBtn.Size = UDim2.fromOffset(42, 26)
+badgeBtn.Position = UDim2.fromScale(0.03, 0.105)
+badgeBtn.BackgroundColor3 = Color3.fromRGB(22, 26, 42)
+badgeBtn.TextColor3 = Color3.fromRGB(0, 255, 255)
+badgeBtn.Font = Enum.Font.GothamBlack
+badgeBtn.TextSize = 11
+badgeBtn.Text = "VW"
+badgeBtn.ZIndex = 50
+badgeBtn.Parent = gui
+round(badgeBtn, 6)
+stroke(badgeBtn, Color3.fromRGB(0, 255, 255), 1)
+
+local function setMenuVisible(open)
+	if togglingMenu then return end
+	togglingMenu = true
+	menuOpen = open
+	if menuOpen then
+		panel.Visible = true
+		local t = TweenService:Create(panel, TweenInfo.new(0.16, Enum.EasingStyle.Quint), { Size = PANEL_OPEN_SIZE })
+		t:Play()
+		task.delay(0.18, function() togglingMenu = false end)
+	else
+		local t = TweenService:Create(panel, TweenInfo.new(0.14, Enum.EasingStyle.Quint), { Size = PANEL_CLOSED_SIZE })
+		t:Play()
+		task.delay(0.16, function()
+			if not menuOpen then panel.Visible = false end
+			togglingMenu = false
+		end)
+	end
+end
+
+badgeBtn.MouseButton1Click:Connect(function() setMenuVisible(not menuOpen) end)
+
+track(UserInputService.InputBegan:Connect(function(input, gp)
+	if isUnloaded or gp then return end
+	if input.KeyCode == Config.MenuKey then
+		setMenuVisible(not menuOpen)
+	end
+end))
+
+track(RunService.RenderStepped:Connect(function(dt)
+	if isUnloaded then return end
+	pcall(function()
+		local now = os.clock()
+		if now - lastBallScan > 0.35 or #cachedBalls == 0 then
+			lastBallScan = now
+			refreshBalls()
+		end
+
+		local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+		local cam = Workspace.CurrentCamera
+		if not root or #cachedBalls == 0 then
+			telemetry.Text = "Dist: -- | Spd: -- | ETA: -- | AIM: --"
+			return
+		end
+
+		local preset = PARRY_PRESETS[Config.Preset] or PARRY_PRESETS.Pro
+		local pingSec = getPingSec()
+
+		local bestBall, bestDist, bestVel, bestEta, bestTarget = nil, math.huge, Vector3.zero, 99, nil
+		for _, ball in ipairs(cachedBalls) do
+			if ball and ball.Parent then
+				local vel = getBallVelocity(ball, dt)
+				local toMe = root.Position - ball.Position
+				local dist = toMe.Magnitude
+				local speed = vel.Magnitude
+				local closing = speed > 1 and math.max(vel:Dot(toMe.Unit), 1) or 1
+				local eta = dist / closing
+				local targetPlr = findTargetedPlayer(ball, vel)
+
+				local score = eta
+				if targetPlr == LocalPlayer then
+					score = score - 10
+				end
+				if score < (bestBall and ((bestTarget == LocalPlayer and (bestEta - 10)) or bestEta) or math.huge) then
+					bestBall, bestDist, bestVel, bestEta, bestTarget = ball, dist, vel, eta, targetPlr
+				end
+			end
+		end
+
+		if not bestBall then
+			telemetry.Text = "Dist: -- | Spd: -- | ETA: -- | AIM: --"
+			return
+		end
+
+		local speed = bestVel.Magnitude
+		local aimTag = (bestTarget == LocalPlayer) and "ME" or (bestTarget and "OTHER" or "NONE")
+		telemetry.Text = string.format("Dist: %d | Spd: %d | ETA: %.2fs | AIM: %s", math.floor(bestDist + 0.5), math.floor(speed + 0.5), math.min(bestEta, 9.99), aimTag)
+
+		if Config.BallESP then
+			if not ballHighlight or not ballHighlight.Parent then
+				ballHighlight = Instance.new("Highlight")
+				ballHighlight.FillColor = Color3.fromRGB(0, 255, 255)
+				ballHighlight.OutlineColor = Color3.fromRGB(168, 85, 247)
+				ballHighlight.FillTransparency = 0.45
+				ballHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+				ballHighlight.Parent = gui
+			end
+			ballHighlight.Adornee = bestBall
+
+			if not ballBillboard or not ballBillboard.Parent then
+				ballBillboard = Instance.new("BillboardGui")
+				ballBillboard.Size = UDim2.fromOffset(128, 26)
+				ballBillboard.StudsOffset = Vector3.new(0, 2.5, 0)
+				ballBillboard.AlwaysOnTop = true
+				ballBillboard.Parent = gui
+
+				local lbl = Instance.new("TextLabel")
+				lbl.Name = "Txt"
+				lbl.Size = UDim2.fromScale(1, 1)
+				lbl.BackgroundColor3 = Color3.fromRGB(14, 16, 26)
+				lbl.BackgroundTransparency = 0.25
+				lbl.TextColor3 = Color3.fromRGB(0, 255, 255)
+				lbl.Font = Enum.Font.GothamBold
+				lbl.TextSize = 11
+				lbl.Parent = ballBillboard
+				round(lbl, 6)
+			end
+			ballBillboard.Adornee = bestBall
+			local lbl = ballBillboard:FindFirstChild("Txt")
+			if lbl then lbl.Text = string.format("BALL • %dm (%d)", math.floor(bestDist + 0.5), math.floor(speed + 0.5)) end
+		end
+
+		if Config.TargetESP then
+			if bestTarget and bestTarget.Character then
+				if not targetHighlight or not targetHighlight.Parent then
+					targetHighlight = Instance.new("Highlight")
+					targetHighlight.FillColor = Color3.fromRGB(244, 63, 94)
+					targetHighlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+					targetHighlight.FillTransparency = 0.65
+					targetHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+					targetHighlight.Parent = gui
+				end
+				targetHighlight.Adornee = bestTarget.Character
+			elseif targetHighlight then
+				pcall(function() targetHighlight:Destroy() end)
+				targetHighlight = nil
+			end
+		end
+
+		if Config.SpectateBall and cam then cam.CameraSubject = bestBall end
+
+		if Config.AutoParry then
+			local toMe = root.Position - bestBall.Position
+			local aimedAtMe = (bestTarget == LocalPlayer) or (bestTarget == nil and speed > 15 and bestVel:Dot(toMe.Unit) > speed * 0.86)
+			local dynamicMargin = preset.Margin + (speed * preset.SpeedScale) + (pingSec * 0.75)
+			local maxDist = Config.MaxParryDist + preset.RadiusPad
+
+			if aimedAtMe and speed > 14 and bestDist >= Config.MinParryDist and bestDist <= maxDist and bestEta <= dynamicMargin then
+				facePosition(bestBall.Position)
+				triggerParry(preset)
+			end
+		end
+	end)
+end))
+
+notify("Załadowano VoidWare // Blade Ball PRO")
